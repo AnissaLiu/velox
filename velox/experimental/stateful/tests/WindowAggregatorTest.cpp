@@ -1214,6 +1214,97 @@ TEST_F(WindowAggregatorTest, testSnapshotRestoreRebuildsFireIndex) {
       6);
 }
 
+// CUMULATE restore: both step slices survive the snapshot; the rebuilt
+// fire index re-arms each step and the group math (merge-into-first,
+// epoch-aligned start, three-branch cleanup) continues from restored
+// state.
+TEST_F(WindowAggregatorTest, testCumulateSnapshotRestore) {
+  auto captureA =
+      std::make_unique<CaptureTarget>(driverCtx_.get(), nextNodeId());
+  auto aggregatorA = makeAggregator(
+      makeNode({sumOfC()}, 4000, 2000, kCumulative), std::move(captureA));
+  aggregatorA->addInput(windowRecord({1, 1}, {1000, 3000}, {10, 20}));
+  aggregatorA->advance();
+  const auto bytes = aggregatorA->keyedStateBackend().snapshot();
+
+  auto capture =
+      std::make_unique<CaptureTarget>(driverCtx_.get(), nextNodeId());
+  auto* capturePtr = capture.get();
+  auto aggregatorB = makeAggregator(
+      makeNode({sumOfC()}, 4000, 2000, kCumulative), std::move(capture));
+  aggregatorB->keyedStateBackend().restore(bytes);
+  aggregatorB->rebuildFireIndex();
+
+  aggregatorB->processWatermark(4000);
+  ASSERT_EQ(capturePtr->records().size(), 2);
+  EXPECT_EQ(
+      capturePtr->records()[0]->childAt(1)->asFlatVector<Timestamp>()->valueAt(0),
+      Timestamp::fromMillis(0));
+  EXPECT_EQ(
+      capturePtr->records()[0]->childAt(2)->asFlatVector<Timestamp>()->valueAt(0),
+      Timestamp::fromMillis(2000));
+  EXPECT_EQ(
+      capturePtr->records()[0]->childAt(3)->asFlatVector<int64_t>()->valueAt(0),
+      10);
+  EXPECT_EQ(
+      capturePtr->records()[1]->childAt(1)->asFlatVector<Timestamp>()->valueAt(0),
+      Timestamp::fromMillis(0));
+  EXPECT_EQ(
+      capturePtr->records()[1]->childAt(2)->asFlatVector<Timestamp>()->valueAt(0),
+      Timestamp::fromMillis(4000));
+  EXPECT_EQ(
+      capturePtr->records()[1]->childAt(3)->asFlatVector<int64_t>()->valueAt(0),
+      30);
+}
+
+// SESSION restore: the rebuilt fire entry carries the ACTUAL (merged)
+// window from the mapping, not the pinned state window - the merged
+// range fires as one at its own end, and post-restore rows merge and
+// retire against the restored mapping.
+TEST_F(WindowAggregatorTest, testSessionSnapshotRestore) {
+  auto captureA =
+      std::make_unique<CaptureTarget>(driverCtx_.get(), nextNodeId());
+  auto aggregatorA = makeAggregator(
+      makeNode({sumOfC()}, 2000, 0, kSession), std::move(captureA));
+  aggregatorA->addInput(windowRecord({1, 1}, {1000, 2500}, {10, 20}));
+  aggregatorA->advance();
+  const auto bytes = aggregatorA->keyedStateBackend().snapshot();
+
+  auto capture =
+      std::make_unique<CaptureTarget>(driverCtx_.get(), nextNodeId());
+  auto* capturePtr = capture.get();
+  auto aggregatorB = makeAggregator(
+      makeNode({sumOfC()}, 2000, 0, kSession), std::move(capture));
+  aggregatorB->keyedStateBackend().restore(bytes);
+  aggregatorB->rebuildFireIndex();
+
+  // The merged window [1000,4500) fires at 4500 with the full range -
+  // NOT at the state window's end 3000.
+  aggregatorB->processWatermark(4500);
+  ASSERT_EQ(capturePtr->records().size(), 1);
+  EXPECT_EQ(
+      capturePtr->records()[0]->childAt(1)->asFlatVector<Timestamp>()->valueAt(0),
+      Timestamp::fromMillis(1000));
+  EXPECT_EQ(
+      capturePtr->records()[0]->childAt(2)->asFlatVector<Timestamp>()->valueAt(0),
+      Timestamp::fromMillis(4500));
+  EXPECT_EQ(
+      capturePtr->records()[0]->childAt(3)->asFlatVector<int64_t>()->valueAt(0),
+      30);
+
+  // Post-restore rows open fresh windows against the retired mapping.
+  aggregatorB->addInput(windowRecord({1}, {5000}, {5}));
+  aggregatorB->advance();
+  aggregatorB->processWatermark(7000);
+  ASSERT_EQ(capturePtr->records().size(), 2);
+  EXPECT_EQ(
+      capturePtr->records()[1]->childAt(1)->asFlatVector<Timestamp>()->valueAt(0),
+      Timestamp::fromMillis(5000));
+  EXPECT_EQ(
+      capturePtr->records()[1]->childAt(3)->asFlatVector<int64_t>()->valueAt(0),
+      5);
+}
+
 // A shift timezone moves the window grid: Asia/Shanghai is a fixed +8
 // offset, so epoch 0 (1970-01-01 08:00 wall clock) opens the window
 // [08:00, 09:00) in shifted millis, emitted as window_start = 28800000.
