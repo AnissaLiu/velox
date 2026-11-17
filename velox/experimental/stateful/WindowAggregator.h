@@ -168,6 +168,15 @@ class WindowAggregator : public StatefulOperator {
       const RowContainerStateKey& key,
       int64_t windowEnd);
 
+  /// Fires one cumulative step window [groupStart, windowEnd): merges
+  /// the step slice into the group's first slice (write-back), emits
+  /// the cumulative result, cleans per the expired-slices branch and
+  /// chains to the next step unconditionally (Flink
+  /// CumulativeSliceAssigner, SliceAssigners.java:345-397).
+  void fireCumulateWindow(
+      const RowContainerStateKey& key,
+      int64_t windowEnd);
+
   /// Processing-time mode only: (re-)arms the one-shot background wake-up
   /// timer at the fire-index head so the Java mailbox drains the task and
   /// checkWatermarkStatus fires due windows on time even without input.
